@@ -1,0 +1,211 @@
+# Quản lý lệnh & Quản lý tài sản (SMC Trading Bot)
+
+> Tài liệu mô tả quy trình vận hành: vòng đời lệnh, giới hạn slot, tính khối lượng theo rủi ro động, cập nhật vốn và thống kê. Tham chiếu các module có sẵn: `history.py`, `trade_manager.py`, `telegram_notify.py`, `config.py`. Không chứa code thực thi.
+
+---
+
+# PHẦN I — QUẢN LÝ LỆNH
+
+## 1. Vòng đời trạng thái lệnh
+
+| Trạng thái | Ý nghĩa | Điều kiện chuyển trạng thái | Hành động kèm theo |
+|---|---|---|---|
+| **PENDING** | Lệnh chờ, giá chưa chạm entry | Tạo từ setup đạt điểm ≥ 75 và RR ≥ 3.5; qua được kiểm tra trùng lặp/slot | Lưu lịch sử; gửi thông báo tín hiệu mới |
+| **ACTIVE** | Đã khớp entry, đang chạy | LONG: giá thấp ≤ entry mà chưa chạm SL; SHORT: giá cao ≥ entry mà chưa chạm SL | Gửi sự kiện `ACTIVATED` |
+| **WIN** | Chạm Take Profit | LONG: giá cao ≥ TP; SHORT: giá thấp ≤ TP | `rr_result = +RR_RATIO`; cộng vốn; gửi thông báo thắng |
+| **LOSS** | Chạm Stop Loss | LONG: giá thấp ≤ SL; SHORT: giá cao ≥ SL | `rr_result = −1.0`; trừ vốn; gửi thông báo thua |
+| **CANCELLED** | Hủy không đóng lệnh hợp lệ | (1) PENDING quá hạn 20 giờ; (2) PENDING bị giá xuyên thẳng qua SL trước khi khớp entry | Loại khỏi lịch sử khi ghi file; không tính thống kê |
+
+**Thứ tự ưu tiên kiểm tra trong phiên cập nhật:** với lệnh ACTIVE, kiểm tra **SL trước, TP sau** để tránh ghi nhận sai khi một nến xuyên cả hai mức.
+
+## 2. Luồng xử lý mỗi phiên quét (theo từng cặp)
+
+| Bước | Thao tác |
+|---|---|
+| 1 | Tải lịch sử (`load_history`) |
+| 2 | Với mỗi cặp trong danh sách: cập nhật trạng thái lệnh của cặp đó trên dữ liệu nến mới |
+| 3 | Lấy các sự kiện phát sinh (`ACTIVATED`, `CLOSED`) và gửi thông báo Telegram |
+| 4 | Phân tích HTF → POI → tìm setup LTF mới |
+| 5 | Setup hợp lệ: thêm PENDING mới nếu còn slot; gửi thông báo tín hiệu kèm khối lượng đề xuất |
+| 6 | Lưu lịch sử sau khi xử lý xong; in thống kê phiên |
+
+## 3. Quy tắc khớp và đóng lệnh chi tiết
+
+### 3.1 Lệnh đang chờ (PENDING)
+
+| Hướng | Khớp entry | Vượt thẳng qua SL |
+|---|---|---|
+| LONG | `giá thấp nến ≤ entry` | Nếu trong cùng nhịp `giá thấp ≤ SL` → tính **LOSS** ngay (bỏ qua ACTIVE) |
+| SHORT | `giá cao nến ≥ entry` | Nếu `giá cao ≥ SL` → tính **LOSS** ngay |
+| Hủy gián tiếp | Giá chạy qua SL mà chưa từng chạm entry theo nến | Trạng thái chuyển **CANCELLED** |
+
+### 3.2 Lệnh đang chạy (ACTIVE)
+
+| Hướng | Đóng vì LOSS | Đóng vì WIN |
+|---|---|---|
+| LONG | `giá thấp ≤ SL` | `giá cao ≥ TP` |
+| SHORT | `giá cao ≥ SL` | `giá thấp ≤ TP` |
+
+### 3.3 Hết hạn lệnh chờ
+
+- Sau `PENDING_EXPIRE_HOURS = 20` giờ kể từ lúc tạo mà chưa khớp entry → chuyển `CANCELLED`.
+- Mục đích: không giữ lệnh chờ lạc hậu khi cấu trúc đã thay đổi.
+
+## 4. Kiểm soát trùng lặp và giới hạn số lệnh
+
+| Kiểm tra | Quy tắc |
+|---|---|
+| Trùng tín hiệu | Mỗi lệnh có định danh `mã + thời gian OB`; trùng định danh thì không tạo lại |
+| Trùng mã đang mở | Một coin không được đồng thời có lệnh PENDING hoặc ACTIVE |
+| Giới hạn nhóm Crypto | `MAX_CRYPTO_TRADES = 2` (tổng PENDING + ACTIVE của nhóm crypto) |
+| Giới hạn nhóm Forex/Vàng | `MAX_FOREX_TRADES = 1` |
+| Phân nhóm | Có dấu `/` trong mã (BTC/USDT…) thuộc Crypto; mã không có dấu `/` (XAUUSD, GBPUSD) thuộc Forex |
+| Hành động khi đủ slot | Bỏ qua setup, ghi log lý do; **không** hủy lệnh cũ đang chờ để lấy slot |
+
+## 5. Sự kiện, thông báo và thống kê
+
+| Sự kiện | Nội dung gửi Telegram |
+|---|---|
+| Tín hiệu mới (PENDING) | Mã, hướng, Entry/SL/TP, R:R, điểm số, khối lượng/đòn bẩy/ký quỹ đề xuất, thống kê đang mở |
+| `ACTIVATED` | Mã, hướng, entry đã khớp, SL/TP, số lệnh đang chạy/đang chờ |
+| Đóng `WIN` / `LOSS` | Biểu tượng thắng/thua, `rr_result` (R), tổng R tích lũy, số thắng/thua, số lệnh mở |
+| Báo cáo tuần | Tổng lệnh đóng, winrate, tổng R, hiệu suất theo từng mã, trạng thái hiện tại |
+
+**Thống kê tổng hợp:** số thắng, số thua, số PENDING, số ACTIVE, tổng R (`total_rr`); winrate = thắng / tổng lệnh đóng.
+
+## 6. Lưu trữ lịch sử
+
+- File lưu CSV theo `HISTORY_FILE` trong `config.py`.
+- Các cột chính: định danh, mã, hướng, thời gian OB, thời gian tạo, entry, SL, TP, trạng thái, kết quả R, điểm số.
+- Khi ghi: loại bỏ các lệnh `CANCELLED` để file gọn; dữ liệu đóng (`WIN/LOSS`) giữ nguyên để tính hiệu suất.
+
+---
+
+# PHẦN II — QUẢN LÝ TÀN SẢN (VỐN VÀ KHỐI LƯỢNG)
+
+## 7. Nguyên tắc nền
+
+1. **Rủi ro mỗi lệnh cố định theo bậc vốn**, không tăng khối lượng để "gỡ thua".
+2. **Rủi ro thua đo bằng USD**, quy đổi thành khối lượng từ khoảng cách Entry → SL.
+3. **Ký quỹ và đòn bẩy bị giới hạn trần**, kể cả khi SL gần cho khối lượng lý thuyết lớn.
+4. **Tổng số lệnh mở đồng thời bị giới hạn theo nhóm** (mục 4), kiểm soát rủi ro danh mục.
+5. Mọi lệnh giữ chuẩn **RR ≥ 3.5**; không hạ tỷ lệ để tạo lệnh.
+
+## 8. Bậc vốn động (`get_dynamic_risk_params`)
+
+| Số dư hiện tại | Rủi ro mỗi lệnh (`risk_usd`) | Ký quỹ tối đa một vị thế (`max_margin`) |
+|---|---|---|
+| Dưới $10 (khởi đầu $5) | $0.50 | $2.50 |
+| Từ $10 đến dưới $15 | $0.75 | $4.80 |
+| Từ $15 trở lên | $1.00 | $7.00 |
+
+Bậc nâng khi vốn tăng; không hạ xuống giữa chuỗi lệnh thua trừ khi số dư thực tế tụt dưới ngưỡng.
+
+## 9. Công thức tính khối lượng và vị thế
+
+| Bước | Công thức / quy tắc |
+|---|---|
+| Khoảng cách rủi ro | `sl_dist = |Entry − SL|`; bằng 0 hoặc không hợp lệ thì bỏ qua |
+| Khối lượng lý thuyết | `qty = risk_usd / sl_dist` |
+| Giá trị vị thế | `pos_value = qty × Entry` |
+| Rủi ro thực tế | `actual_risk = qty × sl_dist` |
+| Kiểm tra trần vị thế | Nếu `pos_value > max_margin × đòn bẩy tối đa` thì giới hạn `pos_value`, giảm `qty`; `actual_risk` giảm theo (chấp nhận rủi ro nhỏ hơn thay vì vượt margin) |
+| Đòn bẩy đề xuất (Crypto) | Suy ra thô `ceil(pos_value / max_margin)`, kẹp trong **3x–10x** |
+| Đòn bẩy đề xuất (Forex/Vàng) | Trong khoảng **50x–100x** |
+| Ký quỹ sử dụng | `margin_used = pos_value / leverage` |
+
+**Ý nghĩa:** SL càng xa → khối lượng càng nhỏ; SL gần → khối lượng lớn hơn nhưng luôn chặn bởi trần ký quỹ/đòn bẩy.
+
+## 10. Cập nhật vốn khi đóng lệnh
+
+| Kết quả | Ghi nhận vốn |
+|---|---|
+| WIN | Cộng `risk_usd × RR` (mục tiêu 3.5R cho mỗi lệnh thắng) |
+| LOSS | Trừ `risk_usd` (1R) |
+| CANCELLED / EXPIRED | Không ảnh hưởng vốn |
+
+Số dư cập nhật làm đầu vào cho bậc rủi ro của các lệnh sau; thống kê hiển thị cả R tích lũy và giá trị USD tương ứng.
+
+## 11. Kỳ vọng và điểm hòa vốn
+
+- Mục tiêu mỗi lệnh: `RR = 3.5`.
+- Tỷ lệ thắng hòa vốn (chưa trừ phí) xấp xỉ `1 / (1 + 3.5) ≈ 22%`; thực tế cần cao hơn do phí giao dịch, funding và trượt giá.
+- Với rủi ro $0.50/lệnh và tối đa 2 lệnh crypto mở, tổng rủi ro đồng thời giai đoạn đầu ở mức khoảng $1.00; nên giữ tổng rủi ro danh mục trong giới hạn an toàn theo từng bậc vốn.
+
+## 12. Kỷ luật vốn
+
+| Quy tắc | Lý do |
+|---|---|
+| Không mở lệnh khi đã đủ slot nhóm | Giới hạn tương quan và tổng rủi ro |
+| Không tăng size sau lệnh thua | Chỉ nâng bậc theo số dư thực tế |
+| Không giữ PENDING quá 20 giờ | Tránh lệnh lạc hậu sau khi cấu trúc đổi |
+| Không đổi SL rộng hơn để "ở lại thị trường" | SL bám protect level + 0.2 ATR theo định lượng |
+| Bỏ setup RR < 3.5 | Bảo vệ tỷ lệ hoàn vốn dài hạn |
+
+---
+
+# PHẦN III — HIỆN TRẠNG SO VỚI KHOẢNG TRỐNG
+
+## 13. Tính năng đã có trong hệ thống hiện tại
+
+| Nhóm | Đã có | Nguồn |
+|---|---|---|
+| Vòng đời lệnh | PENDING → ACTIVE → WIN/LOSS/CANCELLED; hết hạn 20h | `history.py` |
+| Giới hạn slot | Theo nhóm Crypto/Forex; chặn trùng coin | `history.py` |
+| Thống kê | Thắng/thua/đang mở/tổng R | `history.py` |
+| Tính khối lượng | Bậc vốn, qty theo SL distance, kẹp đòn bẩy 3–10x, trần margin | `telegram_notify.py` |
+| Thông báo | Tín hiệu mới, khớp lệnh, đóng lệnh, báo cáo tuần | `telegram_notify.py` |
+| Lưu trữ | CSV lịch sử | `history.py` / `config.py` |
+
+## 14. Khoảng trống cần bổ sung (chưa làm — chờ duyệt thiết kế)
+
+| Khoản mục | Mô tả cần làm | Mục đích |
+|---|---|---|
+| Đặt lệnh thật trên sàn | Hiện mới là tín hiệu + khối lượng đề xuất; chưa gọi API đặt/hủy lệnh | Chạy tự động |
+| Phí, funding, trượt giá | Chưa trừ commission/funding vào kết quả R | Thống kê thực tế |
+| Chốt lãi từng phần (TP1/TP2) | Chưa chia mục tiêu; chưa dời SL về hòa vốn | Quản lý lệnh nâng cao |
+| Trailing Stop | Chưa có | Bảo vệ lợi nhuận trong trend |
+| Đường vốn & drawdown | Chưa theo dõi đỉnh vốn, sụt giảm tối đa, chuỗi thua | Kiểm soát rủi ro tổng thể |
+| Cooldown sau chuỗi thua | Chưa tạm dừng phiên khi số lần thua liên tiếp vượt ngưỡng | Giảm thua trong giai đoạn thị trường xấu |
+| Nguồn số dư thực tế | Thông báo đang ước lượng vốn từ `INITIAL_FUTURES_BALANCE + tổng R × 0.50`; chưa đọc số dư thật từ tài khoản | Tính size chính xác |
+| Rủi ro danh mục | Chưa có tổng trần rủi ro USD cho tất cả lệnh mở cùng lúc | Chống quá tải rủi ro |
+| Đa nhóm tài sản | Phân riêng vốn Crypto và Forex thay vì dùng chung số dư | Quản lý theo danh mục |
+
+## 15. Bảng thông số quản lý tập trung
+
+| Thông số | Giá trị hiện tại | Dùng cho |
+|---|---|---|
+| `INITIAL_FUTURES_BALANCE` | $5.00 | Vốn khởi đầu |
+| Rủi ro bậc vốn | $0.50 / $0.75 / $1.00 | Tính qty mỗi lệnh |
+| `max_margin` bậc | $2.50 / $4.80 / $7.00 | Trần ký quỹ |
+| Đòn bẩy Crypto | 3x–10x | Kẹp leverage |
+| Đòn bẩy Forex/Vàng | 50x–100x | Kẹp leverage |
+| `MAX_CRYPTO_TRADES` | 2 | Slot nhóm crypto |
+| `MAX_FOREX_TRADES` | 1 | Slot nhóm forex |
+| `PENDING_EXPIRE_HOURS` | 20 | Hủy lệnh chờ |
+| `RR_RATIO` | 3.5 | Mục tiêu lời/rủi ro và kết quả WIN |
+| Ngưỡng điểm tín hiệu | 75/100 | Điều kiện tạo PENDING |
+| Bù đắp SL | 0.2 × ATR | Tránh quét nhiễu sát swing |
+
+---
+
+# PHẦN IV — SƠ ĐỒ LUỒNG NGẮN GỌN
+
+```
+Setup đạt điểm ≥75 + RR≥3.5
+        │
+        ▼
+Kiểm tra trùng ID + trùng coin + slot nhóm
+        │ đủ điều kiện
+        ▼
+PENDING (lưu CSV, gửi Telegram tín hiệu + size đề xuất)
+        │ giá chạm entry (chưa xuyên SL)
+        ▼
+ACTIVE
+   ├── chạm SL → LOSS (−1R, trừ vốn)
+   └── chạm TP  → WIN (+3.5R, cộng vốn)
+PENDING quá 20h hoặc bị xuyên SL → CANCELLED (không ảnh hưởng vốn)
+        │
+        ▼
+Cập nhật số dư → bậc rủi ro mới → thống kê R/USD → báo cáo
+```
